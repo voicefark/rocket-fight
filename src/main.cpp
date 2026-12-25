@@ -95,8 +95,27 @@ BossPart topTurret;
 BossPart botTurret;
 
 // ===== 遊戲狀態 =====
-enum GameState { SELECT_SKILL, PLAYING, GAME_OVER, VICTORY };
+enum GameState { SELECT_SKILL, PLAYING, END_ANIM, GAME_OVER, VICTORY };
 GameState state = SELECT_SKILL;
+
+// 結束動畫控制
+bool endIsVictory = false;
+unsigned long endAnimStart = 0;
+const unsigned long END_ANIM_DURATION = 4000;//動畫總長度（毫秒）
+
+void triggerEndAnim(bool playerWon, unsigned long now) {
+  if (state != PLAYING) return; // 防止同一幀同時觸發勝負
+  state = END_ANIM;
+  endIsVictory = playerWon;
+  endAnimStart = now;
+
+  // 清除場上殘留雷射與子彈，讓結束動畫更清楚
+  topTurret.laserState = 0;
+  botTurret.laserState = 0;
+  bossCore.laserState  = 0;
+  for (int i = 0; i < MAX_P_BULLETS; i++) pBullets[i].active = false;
+  for (int i = 0; i < MAX_E_BULLETS; i++) eBullets[i].active = false;
+}
 
 // 輸入防抖與選單切換冷卻
 bool lastBtnState = HIGH;
@@ -251,7 +270,7 @@ void updatePartLaser(BossPart &part, unsigned long now, bool &isInvincible) {
       pHP--;
       invincUntil = now + hitInvincTime;
       isInvincible = true;
-      if (pHP <= 0) state = GAME_OVER;
+      if (pHP <= 0) triggerEndAnim(false, now);
     }
     if (now >= part.laserTimer) {
       part.laserState = 0;
@@ -745,7 +764,98 @@ void loop() {
     }
     return;
   }
+// ==========================================
+  // 狀態 1.5：結束過場動畫（敗方閃爍＋爆破，按 BTN 可跳過）
+  // ==========================================
+  if (state == END_ANIM) {
+    unsigned long elapsed = now - endAnimStart;
 
+    // 過 200ms 後按 BTN 可立刻跳過，或等動畫播完自動進入結算
+    if ((btnPressed && elapsed > 200) || elapsed >= END_ANIM_DURATION) {
+      state = endIsVictory ? VICTORY : GAME_OVER;
+      return;
+    }
+
+    display.clearDisplay();
+    bool isRage = phase2Triggered;
+    bool blinkOn = (elapsed / 90) % 2 == 0; // 每 90ms 閃爍一次
+
+    if (endIsVictory) {
+      // 【勝利動畫】玩家保持完整，Boss 閃爍震動＋連續爆破
+      display.fillTriangle(px + 4, py, px - 3, py - 3, px - 3, py + 3, SSD1306_WHITE);
+
+      int origX = bossCore.x, origY = bossCore.y;
+      if (blinkOn && elapsed < 1750) {
+        bossCore.x += (int)(esp_random() % 3) - 1;
+        bossCore.y += (int)(esp_random() % 3) - 1;
+        drawBossCoreSprite(now, isRage);
+        bossCore.x = origX;
+        bossCore.y = origY;
+      }
+      if (blinkOn && elapsed < 1500) {
+        drawTurretSprite(topTurret, now, isRage);
+        drawTurretSprite(botTurret, now, isRage);
+      }
+
+      // 連續交錯小爆炸圈
+      for (int k = 0; k < 3; k++) {
+        int cycle = ((int)elapsed + k * 220) % 550;
+        int r = cycle / 35;
+        int ex = origX + 2 + ((k * 5 + (int)(elapsed / 550) * 3) % 11);
+        int ey = origY + 2 + ((k * 7 + (int)(elapsed / 550) * 5) % 15);
+        display.drawCircle(ex, ey, r, SSD1306_WHITE);
+      }
+      // 尾段大爆破衝擊波
+      if (elapsed > 1450) {
+        int bigR = (int)(elapsed - 1450) / 14;
+        display.drawCircle(origX + bossCore.w / 2, origY + bossCore.h / 2, bigR, SSD1306_WHITE);
+      }
+    } else {
+      // 【戰敗動畫】Boss 保持完整，玩家閃爍震動＋炸散碎片
+      drawBossCoreSprite(now, isRage);
+      drawTurretSprite(topTurret, now, isRage);
+      drawTurretSprite(botTurret, now, isRage);
+
+      if (blinkOn && elapsed < 1650) {
+        float jx = (float)((int)(esp_random() % 3) - 1);
+        float jy = (float)((int)(esp_random() % 3) - 1);
+        display.fillTriangle(px + jx + 4, py + jy, px + jx - 3, py + jy - 3, px + jx - 3, py + jy + 3, SSD1306_WHITE);
+      }
+
+      if (elapsed > 550) {
+        float prog = (elapsed - 550) / 1000.0f;
+        int r = (int)(prog * 22.0f);
+        if (r < 28) display.drawCircle((int)px, (int)py, r, SSD1306_WHITE);
+        for (int k = 0; k < 8; k++) {
+          float ang = k * (PI / 4.0f) + 0.3f;
+          int sx = (int)(px + cos(ang) * prog * 28.0f);
+          int sy = (int)(py + sin(ang) * prog * 28.0f);
+          if (sx >= 0 && sx < SCREEN_WIDTH && sy >= 8 && sy <= 55) {
+            display.fillRect(sx, sy, 2, 2, SSD1306_WHITE);
+          }
+        }
+      }
+    }
+
+    // 重繪頂部 HUD（順便遮罩超出戰場邊界的爆炸圓）
+    display.fillRect(0, 0, 128, 7, SSD1306_BLACK);
+    for (int i = 0; i < pHP; i++) display.fillRect(2 + i * 6, 1, 4, 4, SSD1306_WHITE);
+    display.drawRect(56, 1, 70, 5, SSD1306_WHITE);
+    int bossBarW = map(max(0, bossCore.hp), 0, bossCore.maxHp, 0, 68);
+    display.fillRect(57, 2, bossBarW, 3, SSD1306_WHITE);
+    display.drawFastHLine(0, 7, 128, SSD1306_WHITE);
+
+    // 底部提示可按 BTN 跳過
+    display.fillRect(0, 56, 128, 8, SSD1306_BLACK);
+    display.drawFastHLine(0, 56, 128, SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(13, 57);
+    display.print("Press BTN to Skip");
+
+    display.display();
+    return;
+  }
   // ==========================================
   // 狀態 2：結算畫面 (勝利 / 失敗)
   // ==========================================
@@ -833,7 +943,7 @@ void loop() {
       botTurret.hp--; pBullets[i].active = false;
     } else if (hitBox(pBullets[i].x, pBullets[i].y, bossCore.x, bossCore.y, bossCore.w, bossCore.h)) {
       bossCore.hp--; pBullets[i].active = false;
-      if (bossCore.hp <= 0) state = VICTORY;
+      if (bossCore.hp <= 0) triggerEndAnim(true, now);
     }
   }
 
@@ -921,7 +1031,7 @@ void loop() {
       pHP--;
       invincUntil = now + hitInvincTime;
       isInvincible = true;
-      if (pHP <= 0) state = GAME_OVER;
+      if (pHP <= 0) triggerEndAnim(false, now); 
     }
   }
 

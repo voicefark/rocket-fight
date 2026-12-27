@@ -70,6 +70,136 @@ unsigned long invincUntil = 0;
 unsigned long skillReadyTime = 0;  // 單一技能冷卻完成時間
 int shockwaveRadius = 0;           // 消彈視覺特效
 
+// ===== 音效與開關腳位設定 =====
+const int BUZZER_PIN = 25;              // 串聯 100Ω 電阻接蜂鳴器 +
+const int MUTE_BTN_PIN = 27;            // 輕觸按鈕另一腳接 GND
+
+// ===== 聲音開關狀態與防彈跳 =====
+bool soundEnabled = true;               // 預設開啟音效
+int lastMuteReading = HIGH;
+int muteBtnState = HIGH;
+unsigned long lastMuteDebounce = 0;
+const unsigned long MUTE_DEBOUNCE_MS = 50;
+
+// ===== 8-bit 音效引擎 =====
+struct SfxNote {
+  uint16_t freq;     // 頻率 Hz（0 代表休止靜音）
+  uint16_t duration; // 持續時間 ms
+};
+
+enum SfxId {
+  SFX_NONE = 0,
+  SFX_MENU,
+  SFX_SHOOT,
+  SFX_LASER_FIRE,
+  SFX_SKILL,
+  SFX_TURRET_BREAK,
+  SFX_PHASE2,
+  SFX_PLAYER_HIT,
+  SFX_VICTORY,
+  SFX_GAME_OVER
+};
+
+// 各事件音序表
+const SfxNote sfxMenu[]        = {{900, 30}};
+const SfxNote sfxShoot[]       = {{1400, 18}, {950, 18}};
+const SfxNote sfxLaserFire[]   = {{1800, 40}, {1200, 50}, {750, 70}};
+const SfxNote sfxSkill[]       = {{523, 40}, {784, 40}, {1175, 70}};
+const SfxNote sfxTurretBreak[] = {{600, 50}, {420, 60}, {240, 90}, {140, 120}};
+const SfxNote sfxPhase2[]      = {{880, 70}, {0, 30}, {880, 70}, {0, 30}, {1175, 140}};
+const SfxNote sfxPlayerHit[]   = {{220, 60}, {130, 110}};
+const SfxNote sfxVictory[]     = {{523, 100}, {659, 100}, {784, 100}, {1047, 260}};
+const SfxNote sfxGameOver[]    = {{440, 140}, {392, 140}, {349, 140}, {262, 320}};
+
+const SfxNote* curSfx = nullptr;
+int curSfxLen = 0;
+int curSfxIdx = 0;
+int curSfxPriority = 0;
+unsigned long nextNoteTime = 0;
+
+void stopSFX() {
+  noTone(BUZZER_PIN);
+  digitalWrite(BUZZER_PIN, LOW);        // 確保電磁線圈完全斷電不發熱
+  curSfx = nullptr;
+  curSfxPriority = 0;
+}
+
+void playSFX(SfxId id) {
+  if (!soundEnabled) return;            // 靜音狀態直接略過
+
+  const SfxNote* seq = nullptr;
+  int len = 0;
+  int prio = 0;
+
+  switch (id) {
+    case SFX_MENU:         seq = sfxMenu;        len = 1; prio = 1; break;
+    case SFX_SHOOT:        seq = sfxShoot;       len = 2; prio = 1; break;
+    case SFX_LASER_FIRE:   seq = sfxLaserFire;   len = 3; prio = 3; break;
+    case SFX_SKILL:        seq = sfxSkill;       len = 3; prio = 4; break;
+    case SFX_TURRET_BREAK: seq = sfxTurretBreak; len = 4; prio = 5; break;
+    case SFX_PHASE2:       seq = sfxPhase2;      len = 5; prio = 6; break;
+    case SFX_PLAYER_HIT:   seq = sfxPlayerHit;   len = 2; prio = 7; break;
+    case SFX_VICTORY:      seq = sfxVictory;     len = 4; prio = 8; break;
+    case SFX_GAME_OVER:    seq = sfxGameOver;    len = 4; prio = 8; break;
+    default: return;
+  }
+
+  // 高優先權音效播放中，不被低優先權音效覆蓋
+  if (curSfx != nullptr && prio < curSfxPriority) return;
+
+  curSfx = seq;
+  curSfxLen = len;
+  curSfxIdx = 0;
+  curSfxPriority = prio;
+
+  if (curSfx[0].freq > 0) {
+    tone(BUZZER_PIN, curSfx[0].freq);
+  } else {
+    noTone(BUZZER_PIN);
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+  nextNoteTime = millis() + curSfx[0].duration;
+}
+
+void updateSFX(unsigned long now) {
+  if (curSfx == nullptr || now < nextNoteTime) return;
+
+  curSfxIdx++;
+  if (curSfxIdx >= curSfxLen) {
+    stopSFX();
+    return;
+  }
+
+  if (curSfx[curSfxIdx].freq > 0) {
+    tone(BUZZER_PIN, curSfx[curSfxIdx].freq);
+  } else {
+    noTone(BUZZER_PIN);
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+  nextNoteTime = now + curSfx[curSfxIdx].duration;
+}
+
+void updateMuteButton(unsigned long now) {
+  int reading = digitalRead(MUTE_BTN_PIN);
+  if (reading != lastMuteReading) {
+    lastMuteDebounce = now;
+  }
+  if (now - lastMuteDebounce > MUTE_DEBOUNCE_MS) {
+    if (reading != muteBtnState) {
+      muteBtnState = reading;
+      if (muteBtnState == LOW) {        // 按下按鈕瞬間切換開關
+        soundEnabled = !soundEnabled;
+        if (!soundEnabled) {
+          stopSFX();                    // 關閉音效：立刻靜音
+        } else {
+          playSFX(SFX_MENU);            // 開啟音效：嗶一聲確認
+        }
+      }
+    }
+  }
+  lastMuteReading = reading;
+}
+
 // ===== Boss 部位結構體（獨立隨機切招、連發與雷射狀態） =====
 struct BossPart {
   int x, y, w, h;
@@ -115,6 +245,7 @@ void triggerEndAnim(bool playerWon, unsigned long now) {
   bossCore.laserState  = 0;
   for (int i = 0; i < MAX_P_BULLETS; i++) pBullets[i].active = false;
   for (int i = 0; i < MAX_E_BULLETS; i++) eBullets[i].active = false;
+  playSFX(playerWon ? SFX_VICTORY : SFX_GAME_OVER);
 }
 
 // 輸入防抖與選單切換冷卻
@@ -260,6 +391,7 @@ void updatePartLaser(BossPart &part, unsigned long now, bool &isInvincible) {
   if (part.laserState == 1) {
     if (now >= part.laserTimer) {
       part.laserState = 2;          // 轉為實心光束發射
+      playSFX(SFX_LASER_FIRE);
       part.laserTimer = now + 500;  // 持續 0.5 秒
     }
   } else if (part.laserState == 2) {
@@ -268,6 +400,7 @@ void updatePartLaser(BossPart &part, unsigned long now, bool &isInvincible) {
     // 光束寬度約 3px，判定距離 < 3.0px (平方 < 9.0)
     if (!isInvincible && pointToSegmentDistSq(px, py, ox, oy, part.laserEndX, part.laserEndY) < 9.0f) {
       pHP--;
+      if (pHP > 0) playSFX(SFX_PLAYER_HIT);
       invincUntil = now + hitInvincTime;
       isInvincible = true;
       if (pHP <= 0) triggerEndAnim(false, now);
@@ -680,7 +813,9 @@ void startGame() {
 void setup() {
   Serial.begin(115200);
   pinMode(BTN_PIN, INPUT_PULLUP);
-
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(MUTE_BTN_PIN, INPUT_PULLUP);
   Wire.begin(21, 22);
   // Wire.setClock(400000);
 
@@ -701,6 +836,8 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  updateSFX(now);                       // 新增：背景推進音符
+  updateMuteButton(now);                // 新增：偵測聲音開關按鈕
   if (now - lastFrameTime < 33) return; // 鎖定約 30 FPS
   lastFrameTime = now;
 
@@ -724,17 +861,19 @@ void loop() {
       if (rawY > 800) {
         selectedSkill = (SkillType)((selectedSkill + 1) % 3);
         lastMenuMoveTime = now;
+        playSFX(SFX_MENU);
       } else if (rawY < -800) {
         selectedSkill = (SkillType)((selectedSkill + 2) % 3);
         lastMenuMoveTime = now;
+        playSFX(SFX_MENU);
       }
     }
 
     display.clearDisplay();
     display.setTextSize(1);
     display.setTextColor(SSD1306_WHITE);
-    display.setCursor(16, 2);
-    display.println("== SELECT SKILL ==");
+    display.setCursor(2, 2);                    
+    display.println("SELECT SKILL");            
     display.drawFastHLine(0, 11, 128, SSD1306_WHITE);
 
     for (int i = 0; i < 3; i++) {
@@ -757,6 +896,9 @@ void loop() {
     display.drawFastHLine(0, 50, 128, SSD1306_WHITE);
     display.setCursor(4, 54);
     display.print(skillDescs[selectedSkill]);
+    display.setTextSize(1);
+    display.setCursor(102, 2);
+    display.print(soundEnabled ? "SFX" : "OFF");
     display.display();
 
     if (btnPressed) {
@@ -840,6 +982,10 @@ void loop() {
     // 重繪頂部 HUD（順便遮罩超出戰場邊界的爆炸圓）
     display.fillRect(0, 0, 128, 7, SSD1306_BLACK);
     for (int i = 0; i < pHP; i++) display.fillRect(2 + i * 6, 1, 4, 4, SSD1306_WHITE);
+    display.setTextSize(1);                     // ← 新增這 4 行
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(34, 0);
+    display.print(soundEnabled ? "SFX" : "OFF");
     display.drawRect(56, 1, 70, 5, SSD1306_WHITE);
     int bossBarW = map(max(0, bossCore.hp), 0, bossCore.maxHp, 0, 68);
     display.fillRect(57, 2, bossBarW, 3, SSD1306_WHITE);
@@ -868,6 +1014,9 @@ void loop() {
     display.setTextSize(1);
     display.setCursor(10, 44);
     display.println("Press Btn for Menu");
+    display.setTextSize(1);
+    display.setCursor(102, 2);
+    display.print(soundEnabled ? " SFX" : " OFF");
     display.display();
 
     if (btnPressed) {
@@ -904,11 +1053,13 @@ void loop() {
       invincUntil = now + 2500;
     }
     skillReadyTime = now + skillCDs[selectedSkill];
+    playSFX(SFX_SKILL);
   }
 
   // 我方自動連射高速彈
   if (now - lastFireTime > 140) {
     spawnPlayerBullet(px + 4, py);
+    // playSFX(SFX_SHOOT);
     lastFireTime = now;
   }
 
@@ -919,6 +1070,7 @@ void loop() {
   bool isRage = phase2Triggered || (bossCore.hp <= phase2ThresholdHP);
   if (isRage && !phase2Triggered) {
     phase2Triggered = true;
+    playSFX(SFX_PHASE2);
     bannerText = "PHASE 2!";
     bannerUntil = now + 1300;
     bossCore.nextSwitchTime  = min(bossCore.nextSwitchTime,  now + 400 + (esp_random() % 600));
@@ -939,8 +1091,10 @@ void loop() {
 
     if (topTurret.hp > 0 && hitBox(pBullets[i].x, pBullets[i].y, topTurret.x, topTurret.y, topTurret.w, topTurret.h)) {
       topTurret.hp--; pBullets[i].active = false;
+      if (topTurret.hp <= 0) playSFX(SFX_TURRET_BREAK);
     } else if (botTurret.hp > 0 && hitBox(pBullets[i].x, pBullets[i].y, botTurret.x, botTurret.y, botTurret.w, botTurret.h)) {
       botTurret.hp--; pBullets[i].active = false;
+      if (botTurret.hp <= 0) playSFX(SFX_TURRET_BREAK);
     } else if (hitBox(pBullets[i].x, pBullets[i].y, bossCore.x, bossCore.y, bossCore.w, bossCore.h)) {
       bossCore.hp--; pBullets[i].active = false;
       if (bossCore.hp <= 0) triggerEndAnim(true, now);
@@ -1029,6 +1183,7 @@ void loop() {
     if (!isInvincible && abs(eBullets[i].x - px) < hitRadius && abs(eBullets[i].y - py) < hitRadius) {
       eBullets[i].active = false;
       pHP--;
+      if (pHP > 0) playSFX(SFX_PLAYER_HIT);
       invincUntil = now + hitInvincTime;
       isInvincible = true;
       if (pHP <= 0) triggerEndAnim(false, now); 
@@ -1040,6 +1195,9 @@ void loop() {
 
   // [頂部 HUD] 玩家血格 & Boss 核心血條
   for (int i = 0; i < pHP; i++) display.fillRect(2 + i * 6, 1, 4, 4, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(34, 0);
+  display.print(soundEnabled ? "SFX" : "OFF");
   display.drawRect(56, 1, 70, 5, SSD1306_WHITE);
   int bossBarW = map(max(0, bossCore.hp), 0, bossCore.maxHp, 0, 68);
   display.fillRect(57, 2, bossBarW, 3, SSD1306_WHITE);
@@ -1050,7 +1208,6 @@ void loop() {
     display.drawPixel(threshX, 0, SSD1306_WHITE);        // 上方突出白點
     display.drawPixel(threshX, 6, SSD1306_WHITE);        // 下方突出白點
   }
-  display.drawFastHLine(0, 7, 128, SSD1306_WHITE);
   display.drawFastHLine(0, 7, 128, SSD1306_WHITE);
 
   // [底部 HUD] 顯示目前攜帶技能名稱 ＋ 視覺化冷卻進度條
@@ -1150,6 +1307,6 @@ void loop() {
     display.print(bannerText);
     display.setTextColor(SSD1306_WHITE);
   }
-
+  
   display.display();
 }

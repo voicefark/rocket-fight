@@ -682,7 +682,7 @@ void setup() {
   pinMode(BTN_PIN, INPUT_PULLUP);
 
   Wire.begin(21, 22);
-  Wire.setClock(400000);
+  // Wire.setClock(400000);
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     for (;;); // 若螢幕沒亮可改試 0x3D

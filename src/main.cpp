@@ -231,7 +231,7 @@ GameState state = SELECT_SKILL;
 // 結束動畫控制
 bool endIsVictory = false;
 unsigned long endAnimStart = 0;
-const unsigned long END_ANIM_DURATION = 4000;//動畫總長度（毫秒）
+const unsigned long END_ANIM_DURATION = 6000;//動畫總長度（毫秒）
 
 void triggerEndAnim(bool playerWon, unsigned long now) {
   if (state != PLAYING) return; // 防止同一幀同時觸發勝負
@@ -923,35 +923,51 @@ void loop() {
     bool blinkOn = (elapsed / 90) % 2 == 0; // 每 90ms 閃爍一次
 
     if (endIsVictory) {
-      // 【勝利動畫】玩家保持完整，Boss 閃爍震動＋連續爆破
+      // ===== 勝利動畫時間軸（單位：毫秒，可直接改這裡微調節奏） =====
+      const unsigned long TURRET_END      = 2100; // 砲台閃爍結束
+      const unsigned long BOSS_BLINK_END  = 2500; // Boss 閃爍與小爆炸圈結束（原 1750）
+      const unsigned long SHOCKWAVE_START = 2650; // 大衝擊波開始時間（比小爆炸晚 150ms 蓄力停頓）
+      const unsigned long SHOCKWAVE_END   = 3950; // 大衝擊波結束時間（持續 1300ms）
+
+      // 玩家保持完整
       display.fillTriangle(px + 4, py, px - 3, py - 3, px - 3, py + 3, SSD1306_WHITE);
 
       int origX = bossCore.x, origY = bossCore.y;
-      if (blinkOn && elapsed < 1750) {
+      if (blinkOn && elapsed < BOSS_BLINK_END) {
         bossCore.x += (int)(esp_random() % 3) - 1;
         bossCore.y += (int)(esp_random() % 3) - 1;
         drawBossCoreSprite(now, isRage);
         bossCore.x = origX;
         bossCore.y = origY;
       }
-      if (blinkOn && elapsed < 1500) {
+      if (blinkOn && elapsed < TURRET_END) {
         drawTurretSprite(topTurret, now, isRage);
         drawTurretSprite(botTurret, now, isRage);
       }
 
-      // 連續交錯小爆炸圈
-      for (int k = 0; k < 3; k++) {
-        int cycle = ((int)elapsed + k * 220) % 550;
-        int r = cycle / 35;
-        int ex = origX + 2 + ((k * 5 + (int)(elapsed / 550) * 3) % 11);
-        int ey = origY + 2 + ((k * 7 + (int)(elapsed / 550) * 5) % 15);
-        display.drawCircle(ex, ey, r, SSD1306_WHITE);
+      // 階段 1：小爆炸圈（最多 2 個交錯）
+      if (elapsed < BOSS_BLINK_END) {
+        for (int k = 0; k < 2; k++) {
+          int t = (int)elapsed - k * 320;
+          if (t < 0) continue;
+          int cycle = t % 640;
+          if (cycle < 400) {
+            int r = cycle / 36;
+            int seed = t / 640;
+            int ex = origX + 2 + ((k * 7 + seed * 5) % 11);
+            int ey = origY + 2 + ((k * 9 + seed * 7) % 15);
+            display.drawCircle(ex, ey, r, SSD1306_WHITE);
+          }
+        }
       }
-      // 尾段大爆破衝擊波
-      if (elapsed > 1450) {
-        int bigR = (int)(elapsed - 1450) / 14;
+
+      // 階段 2：最後一道大爆破衝擊波
+      if (elapsed >= SHOCKWAVE_START && elapsed < SHOCKWAVE_END) {
+        int bigR = (int)(elapsed - SHOCKWAVE_START) / 10;
         display.drawCircle(origX + bossCore.w / 2, origY + bossCore.h / 2, bigR, SSD1306_WHITE);
       }
+
+      // 階段 3（SHOCKWAVE_END ~ END_ANIM_DURATION）：戰場完全清空留白
     } else {
       // 【戰敗動畫】Boss 保持完整，玩家閃爍震動＋炸散碎片
       drawBossCoreSprite(now, isRage);
